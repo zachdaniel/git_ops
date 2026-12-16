@@ -118,16 +118,18 @@ defmodule Mix.Tasks.GitOps.Release do
     end
   end
 
-  # The units a package's release is proposed through. A grouped package with
-  # solo_pr appears twice — in its group's unit and in a standalone unit of its
-  # own — so both pull requests stay open at once; merging either releases the
-  # package and the next run retires it from whichever remains.
-  defp unit_keys(%Package{pr_group: group, solo_pr?: true, name: name})
-       when is_binary(group) and is_binary(name) and name != group do
-    [group, {:solo, name}]
+  # The units a package's release is proposed through. A package in several
+  # pr_groups appears in each group's unit. A grouped package with solo_pr
+  # additionally appears in a standalone unit of its own, so every pull request
+  # stays open at once; merging any of them releases the package and the next
+  # run retires it from whichever remain.
+  defp unit_keys(%Package{pr_groups: [_ | _] = groups, solo_pr?: true, name: name})
+       when is_binary(name) do
+    if name in groups, do: groups, else: groups ++ [{:solo, name}]
   end
 
-  defp unit_keys(package), do: [package.pr_group || package.name || "release"]
+  defp unit_keys(%Package{pr_groups: [_ | _] = groups}), do: groups
+  defp unit_keys(package), do: [package.name || "release"]
 
   defp unit_display({:solo, name}), do: name
   defp unit_display(name), do: name
@@ -252,28 +254,68 @@ defmodule Mix.Tasks.GitOps.Release do
   end
 
   defp cross_reference_notice({:solo, _name}, [plan]) do
-    group = plan.package.pr_group
+    groups = plan.package.pr_groups
+    links = Enum.map(groups, &"[`#{&1}` group pull request](#{unit_link(&1)})")
+
+    {listing, which, remaining} =
+      case links do
+        [link] -> {link, "that releases", "the other"}
+        _ -> {Enum.join(links, ", "), "any of them releases", "the rest"}
+      end
 
     "> [!WARNING]\n" <>
       "> `#{plan.package.name}` is also part of the " <>
-      "[`#{group}` group pull request](#{unit_link(group)}), and merging that " <>
-      "releases it too. Merge this pull request to release only " <>
+      "#{listing}, and merging #{which} it too. " <>
+      "Merge this pull request to release only " <>
       "`#{plan.package.name}`. Whichever merges first, the next release run " <>
-      "updates or closes the other.\n\n"
+      "updates or closes #{remaining}.\n\n"
   end
 
   defp cross_reference_notice(group, plans) when is_binary(group) do
-    case solo_members(group, plans) do
+    solo = solo_members(group, plans)
+    siblings = sibling_groups(group, plans)
+
+    solo_text =
+      case solo do
+        [] ->
+          []
+
+        members ->
+          links = Enum.map_join(members, ", ", &"[`#{&1}`](#{unit_link({:solo, &1})})")
+
+          [
+            "The following packages also have their own standalone release pull " <>
+              "requests: #{links}. Merging this pull request releases the whole " <>
+              "group; merging a standalone pull request releases only that package."
+          ]
+      end
+
+    sibling_text =
+      case siblings do
+        [] ->
+          []
+
+        siblings ->
+          links =
+            Enum.map_join(siblings, ", ", fn {sibling, members} ->
+              names = Enum.map_join(members, ", ", &"`#{&1}`")
+              "[`#{sibling}`](#{unit_link(sibling)}) (#{names})"
+            end)
+
+          [
+            "Some packages are also part of other group pull requests: #{links}. " <>
+              "Merging this pull request releases them too, and merging one of " <>
+              "those releases its whole group."
+          ]
+      end
+
+    case solo_text ++ sibling_text do
       [] ->
         ""
 
-      members ->
-        links = Enum.map_join(members, ", ", &"[`#{&1}`](#{unit_link({:solo, &1})})")
-
+      parts ->
         "> [!NOTE]\n" <>
-          "> The following packages also have their own standalone release pull " <>
-          "requests: #{links}. Merging this pull request releases the whole " <>
-          "group; merging a standalone pull request releases only that package. " <>
+          "> #{Enum.join(parts, " ")} " <>
           "Whichever merges first, the next release run updates or closes the " <>
           "rest.\n\n"
     end
@@ -281,14 +323,26 @@ defmodule Mix.Tasks.GitOps.Release do
 
   defp solo_members(group, plans) do
     for plan <- plans,
-        plan.package.solo_pr? && plan.package.pr_group == group && plan.package.name != group,
+        plan.package.solo_pr? && group in plan.package.pr_groups && plan.package.name != group,
         do: plan.package.name
   end
 
-  defp counterpart_units(%{unit: {:solo, _}, plans: [plan]}), do: [plan.package.pr_group]
+  # Other groups sharing members with this one, as [{group, [member names]}].
+  defp sibling_groups(group, plans) do
+    plans
+    |> Enum.flat_map(fn plan ->
+      for other <- plan.package.pr_groups, other != group, do: {other, plan.package.name}
+    end)
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.sort_by(&elem(&1, 0))
+  end
 
-  defp counterpart_units(%{unit: group, plans: plans}) when is_binary(group),
-    do: Enum.map(solo_members(group, plans), &{:solo, &1})
+  defp counterpart_units(%{unit: {:solo, _}, plans: [plan]}), do: plan.package.pr_groups
+
+  defp counterpart_units(%{unit: group, plans: plans}) when is_binary(group) do
+    Enum.map(solo_members(group, plans), &{:solo, &1}) ++
+      Enum.map(sibling_groups(group, plans), &elem(&1, 0))
+  end
 
   defp cross_link_pull_requests(results) do
     by_unit = Map.new(results, &{&1.unit, &1})
@@ -333,12 +387,21 @@ defmodule Mix.Tasks.GitOps.Release do
   # Compares blob OIDs rather than contents: on a partial clone, reading a
   # non-HEAD file's contents is a network roundtrip per file, while OIDs
   # resolve from local tree objects.
+  #
+  # A branch is only current if it also carries nothing beyond the proposal: a
+  # package that has since been released through another pull request (one in a
+  # second pr_group, say) drops out of the plans, and its files must leave this
+  # branch along with its entry in the pull request body.
   defp branch_current?(repo, branch, files) do
     Git.remote_branch_tree(repo, branch) != nil &&
       Enum.all?(files, fn {path, contents} ->
         Git.oid_at(repo, "origin/#{branch}", path) == Git.blob_oid(repo, contents)
-      end)
+      end) &&
+      only_proposed_paths?(Git.remote_branch_changed_paths(repo, branch), files)
   end
+
+  defp only_proposed_paths?(nil, _files), do: false
+  defp only_proposed_paths?(paths, files), do: Enum.all?(paths, &Map.has_key?(files, &1))
 
   defp render_unit(repo, plans, opts) do
     Enum.map_reduce(plans, %{}, fn plan, files ->
