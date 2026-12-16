@@ -244,7 +244,11 @@ defmodule GitOps.Mix.Tasks.Test.PullRequestTest do
   # Assigns a stable number per head branch and records every request body,
   # so the cross-linking PATCHes can be asserted on.
   defp stub_solo_github(test_pid) do
-    numbers = %{"git-ops/release/main" => 10, "git-ops/release/pkg_a" => 11}
+    numbers = %{
+      "git-ops/release/main" => 10,
+      "git-ops/release/pkg_a" => 11,
+      "git-ops/release/side" => 12
+    }
 
     Req.Test.stub(GitOps.GitHub, fn conn ->
       {:ok, raw_body, conn} = Plug.Conn.read_body(conn)
@@ -388,6 +392,214 @@ defmodule GitOps.Mix.Tasks.Test.PullRequestTest do
     assert_raise RuntimeError, ~r/may only contain letters/, fn ->
       Release.run(["--dry-run"])
     end
+  end
+
+  # pkg_a is in both "main" (with pkg_b) and "side" (with pkg_c).
+  defp enable_overlapping_groups!(work, extra \\ %{}) do
+    config =
+      @config
+      |> put_in(["packages", "pkg_a", "pr_group"], ["main", "side"])
+      |> put_in(["packages", "pkg_c", "pr_group"], "side")
+      |> Map.merge(extra)
+
+    File.write!(Path.join(work, "git_ops.json"), Jason.encode!(config))
+    GitOps.Config.reload_file_config()
+  end
+
+  test "pr_group accepts a list, and a string stays a one-element list", %{work: work} do
+    enable_overlapping_groups!(work)
+
+    packages = Map.new(GitOps.Config.packages(), &{&1.name, &1})
+    assert packages["pkg_a"].pr_groups == ["main", "side"]
+    assert packages["pkg_b"].pr_groups == ["main"]
+    assert packages["pkg_c"].pr_groups == ["side"]
+  end
+
+  for {label, value, message} <- [
+        {"an empty list", [], ~r/non-empty list/},
+        {"a non-string entry", ["main", 3], ~r/must be strings/},
+        {"duplicate entries", ["main", "main"], ~r/more than once/},
+        {"an invalid entry", ["main", "my group"], ~r/may only contain letters/},
+        {"a non-string, non-list value", 7, ~r/non-empty list/}
+      ] do
+    test "pr_group with #{label} is refused at parse time", %{work: work} do
+      config = put_in(@config, ["packages", "pkg_a", "pr_group"], unquote(Macro.escape(value)))
+      File.write!(Path.join(work, "git_ops.json"), Jason.encode!(config))
+      GitOps.Config.reload_file_config()
+
+      assert_raise RuntimeError, unquote(Macro.escape(message)), fn ->
+        Release.run(["--dry-run"])
+      end
+    end
+  end
+
+  test "a package in two groups is released through both group PRs, cross-linked", %{
+    work: work,
+    origin: origin
+  } do
+    enable_overlapping_groups!(work)
+    commit!(work, "pkg_a/lib.js", "code\n", "feat: a feature")
+    commit!(work, "pkg_b/lib.txt", "text\n", "fix: b fix")
+    commit!(work, "pkg_c/lib.txt", "text\n", "fix: c fix")
+    stub_solo_github(self())
+
+    Release.run([])
+
+    branches = git!(origin, ["branch", "--list"])
+    assert branches =~ "git-ops/release/main"
+    assert branches =~ "git-ops/release/side"
+    refute branches =~ "git-ops/release/pkg_"
+
+    # pkg_a is bumped on both branches; pkg_b only on main, pkg_c only on side.
+    for branch <- ["main", "side"] do
+      assert git!(origin, ["show", "git-ops/release/#{branch}:pkg_a/package.json"]) =~
+               ~s("version": "0.2.0")
+    end
+
+    assert git!(origin, ["show", "git-ops/release/main:pkg_b/version.txt"]) == "0.1.1\n"
+    assert git!(origin, ["show", "git-ops/release/main:pkg_c/version.txt"]) == "0.1.0\n"
+    assert git!(origin, ["show", "git-ops/release/side:pkg_c/version.txt"]) == "0.1.1\n"
+    assert git!(origin, ["show", "git-ops/release/side:pkg_b/version.txt"]) == "0.1.0\n"
+
+    assert_received {:github, "POST", "/repos/example/mono/pulls",
+                     %{"head" => "git-ops/release/main", "body" => main_body}}
+
+    assert_received {:github, "POST", "/repos/example/mono/pulls",
+                     %{"head" => "git-ops/release/side", "body" => side_body}}
+
+    assert main_body =~ "> [!NOTE]"
+    assert main_body =~ "also part of other group pull requests"
+    assert main_body =~ "[`side`](https://github.com/example/mono/pulls?q="
+    assert main_body =~ "(`pkg_a`)"
+    refute main_body =~ "standalone"
+    assert main_body =~ "**pkg_b**"
+    refute main_body =~ "**pkg_c**"
+
+    assert side_body =~ "[`main`](https://github.com/example/mono/pulls?q="
+    assert side_body =~ "(`pkg_a`)"
+    assert side_body =~ "**pkg_c**"
+    refute side_body =~ "**pkg_b**"
+
+    assert_received {:github, "PATCH", "/repos/example/mono/pulls/10", %{"body" => linked_main}}
+    assert_received {:github, "PATCH", "/repos/example/mono/pulls/12", %{"body" => linked_side}}
+    assert linked_main =~ "(https://github.com/example/mono/pull/12)"
+    assert linked_side =~ "(https://github.com/example/mono/pull/10)"
+    refute linked_main =~ "pulls?q="
+    refute linked_side =~ "pulls?q="
+  end
+
+  test "a solo PR names every group that also releases its package", %{work: work} do
+    enable_overlapping_groups!(work)
+
+    config =
+      put_in(
+        Jason.decode!(File.read!(Path.join(work, "git_ops.json"))),
+        ["packages", "pkg_a", "solo_pr"],
+        true
+      )
+
+    File.write!(Path.join(work, "git_ops.json"), Jason.encode!(config))
+    GitOps.Config.reload_file_config()
+
+    commit!(work, "pkg_a/lib.js", "code\n", "feat: a feature")
+    commit!(work, "pkg_c/lib.txt", "text\n", "fix: c fix")
+    stub_solo_github(self())
+
+    Release.run([])
+
+    assert_received {:github, "POST", "/repos/example/mono/pulls",
+                     %{"head" => "git-ops/release/pkg_a", "body" => solo_body}}
+
+    assert_received {:github, "POST", "/repos/example/mono/pulls",
+                     %{"head" => "git-ops/release/main", "body" => main_body}}
+
+    assert solo_body =~ "> [!WARNING]"
+    assert solo_body =~ "`main` group pull request"
+    assert solo_body =~ "`side` group pull request"
+    assert solo_body =~ "merging any of them releases it too"
+
+    assert main_body =~ "standalone release pull requests"
+    assert main_body =~ "also part of other group pull requests"
+  end
+
+  test "after one group PR merges, the other keeps only the unreleased packages", %{
+    work: work,
+    origin: origin
+  } do
+    enable_overlapping_groups!(work)
+    commit!(work, "pkg_a/lib.js", "code\n", "feat: a feature")
+    commit!(work, "pkg_b/lib.txt", "text\n", "fix: b fix")
+    commit!(work, "pkg_c/lib.txt", "text\n", "fix: c fix")
+    stub_solo_github(self())
+
+    Release.run([])
+    flush_solo_github_messages()
+
+    # The "side" PR merges: pkg_a and pkg_c are released.
+    git!(work, ["tag", "pkg_a-v0.2.0"])
+    git!(work, ["tag", "pkg_c-v0.1.1"])
+
+    Release.run([])
+
+    # "main" now proposes only pkg_b, and no longer mentions "side".
+    assert git!(origin, ["show", "git-ops/release/main:pkg_a/package.json"]) =~
+             ~s("version": "0.1.0")
+
+    assert git!(origin, ["show", "git-ops/release/main:pkg_b/version.txt"]) == "0.1.1\n"
+
+    assert_received {:github, "POST", "/repos/example/mono/pulls",
+                     %{"head" => "git-ops/release/main", "body" => main_body}}
+
+    refute main_body =~ "other group pull requests"
+    refute main_body =~ "**pkg_a**"
+    assert main_body =~ "**pkg_b**"
+  end
+
+  test "a group left with nothing to release has its PR closed", %{work: work} do
+    enable_overlapping_groups!(work, %{"close_stale_pull_requests" => true})
+    commit!(work, "pkg_a/lib.js", "code\n", "feat: a feature")
+    git!(work, ["tag", "pkg_a-v0.2.0"])
+    stub_closing_github(self())
+
+    Release.run([])
+
+    # pkg_a is released, so neither "main" nor "side" has anything to propose;
+    # both open PRs are closed.
+    assert_received {:github, "POST", "/repos/example/mono/issues/10/comments", _}
+    assert_received {:github, "POST", "/repos/example/mono/issues/12/comments", _}
+  end
+
+  defp flush_solo_github_messages do
+    receive do
+      {:github, _, _, _} -> flush_solo_github_messages()
+    after
+      0 -> :ok
+    end
+  end
+
+  # "main" (#10) and "side" (#12) each have an open pull request.
+  defp stub_closing_github(test_pid) do
+    Req.Test.stub(GitOps.GitHub, fn conn ->
+      conn = Plug.Conn.fetch_query_params(conn)
+      {:ok, raw_body, conn} = Plug.Conn.read_body(conn)
+      payload = if raw_body == "", do: %{}, else: Jason.decode!(raw_body)
+      send(test_pid, {:github, conn.method, conn.request_path, payload})
+
+      case {conn.method, conn.request_path} do
+        {"GET", "/repos/example/mono/pulls"} ->
+          case conn.params["head"] do
+            "example:git-ops/release/main" -> Req.Test.json(conn, [%{"number" => 10}])
+            "example:git-ops/release/side" -> Req.Test.json(conn, [%{"number" => 12}])
+            _ -> Req.Test.json(conn, [])
+          end
+
+        {"POST", "/repos/example/mono/issues/" <> _} ->
+          Req.Test.json(conn, %{})
+
+        {"PATCH", "/repos/example/mono/pulls/" <> number} ->
+          Req.Test.json(conn, %{"html_url" => "https://github.com/example/mono/pull/#{number}"})
+      end
+    end)
   end
 
   test "dry run with --output writes proposals without pushing", %{

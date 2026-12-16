@@ -56,7 +56,7 @@ Per-package options:
 | `exclude_paths` | `[]` | package-relative paths whose commits don't count |
 | `depends_on` | `[]` | repo-relative paths whose commits also count — shared code the package ships |
 | `patch_on_any_change` | `false` | release a patch for any conventional commit, not only fixes/features/breaking changes |
-| `pr_group` | none | pull-request grouping (see below) |
+| `pr_group` | none | pull-request grouping: a group name, or a list of names (see below) |
 | `solo_pr` | `false` | with `pr_group`: also keep a standalone release PR for this package (see below) |
 
 `managed_files` entries take a `type` — `"mix"` (`@version "..."`), `"json"`
@@ -89,7 +89,12 @@ phases, designed to run in CI on every push to the main branch:
    and opens or updates its pull request. Packages sharing a `pr_group`
    share one branch and PR; every other package gets its own. Because a
    `pr_group` becomes part of the branch name, it may only contain
-   letters, digits, `+`, `.`, `_`, `/`, and `-`. A grouped
+   letters, digits, `+`, `.`, `_`, `/`, and `-`. `pr_group` may also be a
+   list of names (`"pr_group": ["web+api", "api+worker"]`), which
+   puts the package in every listed group, so it appears in each group's PR.
+   Each PR's body notes the other group PRs that share members with it;
+   whichever merges first releases the shared packages, and the next run
+   drops them from the other PR (or closes it when nothing is left). A grouped
    package with `"solo_pr": true` additionally keeps its own standalone
    PR: merging the group PR releases the whole group including it, while
    merging the standalone PR releases only that package. Each PR's body

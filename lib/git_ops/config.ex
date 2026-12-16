@@ -139,19 +139,42 @@ defmodule GitOps.Config do
     end
   end
 
+  # `pr_group` is a group name or a list of them. Each group name becomes part
+  # of a branch name (git-ops/release/<group>), so it must be a valid git ref
+  # component. Refuse at parse time; a bad name would otherwise only fail at
+  # push time, deep into a release run.
+  defp parse_pr_groups(nil, _path), do: []
+  defp parse_pr_groups(group, path) when is_binary(group), do: parse_pr_groups([group], path)
+
+  defp parse_pr_groups(groups = [_ | _], path) do
+    Enum.each(groups, fn group ->
+      unless is_binary(group) do
+        raise "pr_group entries (package #{path}) must be strings, got #{inspect(group)}"
+      end
+
+      unless group =~ ~r"\A[A-Za-z0-9][A-Za-z0-9+._/-]*\z" do
+        raise "pr_group #{inspect(group)} (package #{path}) is used in a branch name, " <>
+                "so it may only contain letters, digits, `+`, `.`, `_`, `/`, and `-`, " <>
+                "and must start with a letter or digit"
+      end
+    end)
+
+    if length(Enum.uniq(groups)) != length(groups) do
+      raise "pr_group (package #{path}) lists the same group more than once: #{inspect(groups)}"
+    end
+
+    groups
+  end
+
+  defp parse_pr_groups(other, path) do
+    raise "pr_group (package #{path}) must be a string or a non-empty list of strings, " <>
+            "got #{inspect(other)}"
+  end
+
   defp build_package(path, config) do
     name = config["name"] || Path.basename(path)
 
-    # pr_group becomes part of a branch name (git-ops/release/<group>), so it
-    # must be a valid git ref component. Refuse at parse time; a bad name
-    # would otherwise only fail at push time, deep into a release run.
-    pr_group = config["pr_group"]
-
-    if is_binary(pr_group) && !(pr_group =~ ~r"\A[A-Za-z0-9][A-Za-z0-9+._/-]*\z") do
-      raise "pr_group #{inspect(pr_group)} (package #{path}) is used in a branch name, " <>
-              "so it may only contain letters, digits, `+`, `.`, `_`, `/`, and `-`, " <>
-              "and must start with a letter or digit"
-    end
+    pr_groups = parse_pr_groups(config["pr_group"], path)
 
     %Package{
       path: path,
@@ -159,7 +182,7 @@ defmodule GitOps.Config do
       prefix: config["version_tag_prefix"] || "#{name}-v",
       changelog_file: config["changelog_file"] || Path.join(path, "CHANGELOG.md"),
       version_source: parse_version_source(config["version_source"], path) || :tags,
-      pr_group: pr_group,
+      pr_groups: pr_groups,
       solo_pr?: config["solo_pr"] || false,
       version_file: derive_version_file(config, path),
       managed_files: parse_managed_files(config["managed_files"], path),

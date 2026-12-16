@@ -269,6 +269,21 @@ defmodule GitOps.Git do
   end
 
   @doc """
+  The paths the `origin` remote's `branch` changes relative to its parent
+  commit, or `nil` when they cannot be determined. Compares trees only, so it
+  never fetches blobs on a partial clone.
+  """
+  @spec remote_branch_changed_paths(Git.Repository.t(), String.t()) :: [String.t()] | nil
+  def remote_branch_changed_paths(repo, branch) do
+    ref = "origin/#{branch}"
+
+    case cmd(repo, ["diff-tree", "-r", "--name-only", "#{ref}^", ref]) do
+      {:ok, output} -> String.split(output, "\n", trim: true)
+      _ -> nil
+    end
+  end
+
+  @doc """
   The subject line of a commit.
   """
   @spec commit_subject!(Git.Repository.t(), String.t()) :: String.t()
