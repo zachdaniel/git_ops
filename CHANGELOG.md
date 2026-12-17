@@ -5,6 +5,15 @@ See [Conventional Commits](Https://conventionalcommits.org) for commit guideline
 
 <!-- changelog -->
 
+## [v2.13.0](https://github.com/zachdaniel/git_ops/compare/v2.12.4...v2.13.0) (2026-12-17)
+
+
+
+
+### Features:
+
+* allow a package to belong to multiple pr_groups (#86) by MuhammedEl-Sayed [(#86)](https://github.com/zachdaniel/git_ops/pull/86)
+
 ## [v2.12.4](https://github.com/zachdaniel/git_ops/compare/v2.12.3...v2.12.4) (2026-11-07)
 
 
